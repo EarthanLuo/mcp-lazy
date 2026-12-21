@@ -44,4 +44,4 @@ A project `mcpServers` entry with `command` or `url` defines a project server an
 npm test
 ```
 
-`test/aoci.test.ts` requires `C:/Users/<user>/.local/bin/aoci.exe` and `D:/path/to/AMS/.aoci`. The test skips when either path is missing.
+`test/aoci.test.ts` needs `MCP_LAZY_TEST_REPO` (a repo containing `.aoci` state) and `MCP_LAZY_TEST_AOCI_BIN` (path to the `aoci` binary). The test is skipped when either variable is unset or its path does not exist.
