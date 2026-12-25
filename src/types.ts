@@ -49,6 +49,7 @@ export interface McpTool {
 	name: string;
 	description?: string;
 	inputSchema?: unknown;
+	annotations?: unknown;
 }
 
 export interface McpContentBlock {

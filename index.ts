@@ -1,186 +1,35 @@
 import { Type } from "typebox";
 import { CONFIG_DIR_NAME, getAgentDir, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { loadLazyMcpConfig } from "./src/config.ts";
+import { buildToolDescription, findMcpTool, formatStatus, formatToolDescription, formatTools } from "./src/format.ts";
+import { executeMcpTool, resultToPreviewText, type McpToolParams } from "./src/gateway.ts";
+import { MAX_COMMAND_PREVIEW_BYTES, limitText, saveFullOutput } from "./src/output.ts";
 import { McpServerPool } from "./src/pool.ts";
-import type { LoadedConfig, McpCallToolResult, McpContentBlock, McpTool } from "./src/types.ts";
-
-const MAX_COMMAND_OUTPUT = 4000;
-const MAX_DESCRIPTION_CHARS = 120;
-
-type PiContent = { type: "text"; text: string } | { type: "image"; data: string; mimeType: string };
-
-interface McpToolParams {
-	action: string;
-	server?: string;
-	tool?: string;
-	args?: unknown;
-}
+import type { LoadedConfig } from "./src/types.ts";
 
 const McpParameters = Type.Object({
 	action: Type.String({
-		enum: ["list", "tools", "call", "stop"],
-		description: "list: server status (starts nothing); tools: list a server's tools; call: call one tool; stop: close a server",
+		enum: ["list", "tools", "describe", "call", "stop"],
+		description: "list: server status (starts nothing); tools: list a server's tools with compact parameter signatures; describe: show one tool's full inputSchema; call: call one tool; stop: close a server",
 	}),
-	server: Type.Optional(Type.String({ description: "MCP server name (tools, call, stop)" })),
-	tool: Type.Optional(Type.String({ description: "MCP tool name (call)" })),
+	server: Type.Optional(Type.String({ description: "MCP server name (tools, describe, call, stop)" })),
+	tool: Type.Optional(Type.String({ description: "MCP tool name (describe, call)" })),
 	args: Type.Optional(Type.Any({ description: "JSON object of tool arguments (call)" })),
 }, { additionalProperties: false });
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-	return typeof value === "object" && value !== null && !Array.isArray(value);
-}
 
 function errorMessage(error: unknown): string {
 	return error instanceof Error ? error.message : String(error);
 }
 
-function firstLine(text: string | undefined): string {
-	if (!text) return "";
-	const line = text.split(/\r?\n/).find((entry) => entry.trim().length > 0)?.trim() ?? "";
-	return line.length <= MAX_DESCRIPTION_CHARS ? line : `${line.slice(0, MAX_DESCRIPTION_CHARS - 1)}…`;
+async function previewText(text: string): Promise<string> {
+	const limited = await limitText(text, {
+		maxBytes: MAX_COMMAND_PREVIEW_BYTES,
+		saveOutput: saveFullOutput,
+	});
+	return limited.text;
 }
 
-function capOutput(text: string): string {
-	if (text.length <= MAX_COMMAND_OUTPUT) return text;
-	return `${text.slice(0, MAX_COMMAND_OUTPUT)}\n... (truncated ${text.length - MAX_COMMAND_OUTPUT} chars)`;
-}
-
-function formatStatus(pool: McpServerPool | undefined, loaded: LoadedConfig | undefined): string {
-	if (!pool || !loaded) return "MCP config is not loaded for this session yet.";
-	const statuses = pool.list();
-	const lines: string[] = [`MCP servers (${statuses.length} selected, lazy start):`];
-	if (statuses.length === 0) lines.push("  none selected for this project");
-	for (const status of statuses) {
-		const parts = [`  ${status.name}: ${status.state}`];
-		if (status.toolCount !== undefined) parts.push(`(${status.toolCount} tools)`);
-		if (status.description) parts.push(`- ${status.description}`);
-		lines.push(parts.join(" "));
-		lines.push(`    scope: ${status.scope}, source: ${status.source}`);
-		if (status.error) lines.push(`    error: ${status.error}`);
-	}
-	if (loaded.notes.length > 0) {
-		lines.push("Notes:");
-		for (const note of loaded.notes) lines.push(`  - ${note}`);
-	}
-	if (loaded.errors.length > 0) {
-		lines.push("Config errors:");
-		for (const error of loaded.errors) lines.push(`  - ${error}`);
-	}
-	return lines.join("\n");
-}
-
-function formatTools(server: string, tools: readonly McpTool[]): string {
-	if (tools.length === 0) return `MCP server "${server}" exposes no tools.`;
-	const lines = [`MCP server "${server}" exposes ${tools.length} tool${tools.length === 1 ? "" : "s"}:`];
-	for (const tool of tools) {
-		const description = firstLine(tool.description);
-		lines.push(description ? `- ${tool.name}: ${description}` : `- ${tool.name}`);
-	}
-	return lines.join("\n");
-}
-
-function blockToPiContent(block: McpContentBlock): PiContent {
-	if (block.type === "text" && typeof block.text === "string") return { type: "text", text: block.text };
-	if (block.type === "image" && typeof block.data === "string" && typeof block.mimeType === "string") {
-		return { type: "image", data: block.data, mimeType: block.mimeType };
-	}
-	return { type: "text", text: JSON.stringify(block) };
-}
-
-function toPiContent(result: McpCallToolResult): PiContent[] {
-	const content = (result.content ?? []).map(blockToPiContent);
-	if (content.length > 0) return content;
-	if (result.structuredContent !== undefined) return [{ type: "text", text: JSON.stringify(result.structuredContent) }];
-	return [{ type: "text", text: "(empty result)" }];
-}
-
-function contentToText(content: readonly PiContent[]): string {
-	return content.map((item) => (item.type === "text" ? item.text : `[image ${item.mimeType}]`)).join("\n");
-}
-
-function buildToolDescription(loaded: LoadedConfig): string {
-	const lines = [
-		"Lazy MCP gateway. Servers start on first use and stay connected until stopped or the session ends.",
-		"Actions: list (server status, starts nothing), tools (list a server's tools), call (call one tool), stop (close a server).",
-	];
-	if (loaded.servers.length === 0) {
-		lines.push("No MCP servers are selected for this project.");
-	} else {
-		lines.push("Selected servers:");
-		for (const def of loaded.servers) {
-			const description = firstLine(def.config.description);
-			lines.push(description ? `- ${def.name}: ${description}` : `- ${def.name}`);
-		}
-	}
-	if (loaded.errors.length > 0) lines.push(`${loaded.errors.length} config error(s); see /mcp status.`);
-	return lines.join("\n");
-}
-
-function errorResult(message: string, details: Record<string, unknown>) {
-	return {
-		content: [{ type: "text" as const, text: message }],
-		details: { ...details, isError: true },
-		isError: true,
-	};
-}
-
-async function executeMcpTool(pool: McpServerPool, loaded: LoadedConfig, params: McpToolParams) {
-	const action = params.action;
-	try {
-		if (action === "list") {
-			return {
-				content: [{ type: "text" as const, text: formatStatus(pool, loaded) }],
-				details: { servers: pool.list() },
-			};
-		}
-		if (action === "tools") {
-			if (!params.server) return errorResult("The tools action requires a server name.", { action });
-			const tools = await pool.listTools(params.server);
-			return {
-				content: [{ type: "text" as const, text: formatTools(params.server, tools) }],
-				details: { server: params.server, tools: tools.map((tool) => tool.name), isError: false },
-			};
-		}
-		if (action === "call") {
-			if (!params.server) return errorResult("The call action requires a server name.", { action });
-			if (!params.tool) return errorResult("The call action requires a tool name.", { server: params.server });
-			let args: Record<string, unknown> = {};
-			if (params.args !== undefined) {
-				if (!isPlainObject(params.args)) {
-					return errorResult(`MCP tool args for "${params.server}/${params.tool}" must be a JSON object.`, {
-						server: params.server,
-						tool: params.tool,
-					});
-				}
-				args = params.args;
-			}
-			const result = await pool.callTool(params.server, params.tool, args);
-			const isError = result.isError === true;
-			let content = toPiContent(result);
-			if (isError && content.every((item) => item.type === "text" && (item.text.trim() === "" || item.text === "(empty result)"))) {
-				content = [{ type: "text", text: `MCP tool "${params.server}/${params.tool}" reported an error with no message.` }];
-			}
-			return {
-				content,
-				details: { server: params.server, tool: params.tool, isError },
-				...(isError ? { isError: true } : {}),
-			};
-		}
-		if (action === "stop") {
-			if (!params.server) return errorResult("The stop action requires a server name.", { action });
-			await pool.stop(params.server);
-			return {
-				content: [{ type: "text" as const, text: `Stopped MCP server "${params.server}".` }],
-				details: { server: params.server, isError: false },
-			};
-		}
-		return errorResult(`Unknown MCP action "${action}".`, { action });
-	} catch (error) {
-		return errorResult(errorMessage(error), { server: params.server, tool: params.tool });
-	}
-}
-
-const COMMAND_USAGE = "Usage: /mcp [status | tools <server> | call <server> <tool> [json-args] | stop <server>]";
+const COMMAND_USAGE = "Usage: /mcp [status | tools <server> | describe <server> <tool> | call <server> <tool> [json-args] | stop <server>]";
 
 export default function registerMcpLazyExtension(pi: ExtensionAPI): void {
 	let pool: McpServerPool | undefined;
@@ -192,19 +41,36 @@ export default function registerMcpLazyExtension(pi: ExtensionAPI): void {
 	};
 
 	pi.registerCommand("mcp", {
-		description: "Lazy MCP: status, tools <server>, call <server> <tool> [json-args], stop <server>",
+		description: "Lazy MCP: status, tools <server>, describe <server> <tool>, call <server> <tool> [json-args], stop <server>",
 		handler: async (rawArgs, ctx) => {
 			const args = rawArgs.trim();
 			try {
 				if (args === "" || args === "status") {
-					ctx.ui.notify(formatStatus(pool, loaded), "info");
+					ctx.ui.notify(await previewText(formatStatus(pool?.list(), loaded)), "info");
 					return;
 				}
 				const toolsMatch = /^tools\s+(\S+)$/.exec(args);
 				if (toolsMatch) {
 					const server = toolsMatch[1]!;
 					const tools = await requirePool().listTools(server);
-					ctx.ui.notify(capOutput(formatTools(server, tools)), "info");
+					ctx.ui.notify(await previewText(formatTools(server, tools)), "info");
+					return;
+				}
+				const describeMatch = /^describe\s+(\S+)\s+(\S+)$/.exec(args);
+				if (describeMatch) {
+					const server = describeMatch[1]!;
+					const toolName = describeMatch[2]!;
+					const tools = await requirePool().listTools(server);
+					const tool = findMcpTool(tools, toolName);
+					if (!tool) {
+						ctx.ui.notify(await previewText(`MCP server "${server}" has no tool "${toolName}".`), "error");
+						return;
+					}
+					ctx.ui.notify(await previewText(formatToolDescription(server, tool)), "info");
+					return;
+				}
+				if (/^describe(?:\s|$)/.test(args)) {
+					ctx.ui.notify("Usage: /mcp describe <server> <tool>", "error");
 					return;
 				}
 				const callMatch = /^call\s+(\S+)\s+(\S+)(?:\s+([\s\S]+))?$/.exec(args);
@@ -218,30 +84,31 @@ export default function registerMcpLazyExtension(pi: ExtensionAPI): void {
 						try {
 							parsed = JSON.parse(rawJson);
 						} catch (error) {
-							ctx.ui.notify(`Invalid JSON args: ${errorMessage(error)}`, "error");
+							ctx.ui.notify(await previewText(`Invalid JSON args: ${errorMessage(error)}`), "error");
 							return;
 						}
-						if (!isPlainObject(parsed)) {
+						if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
 							ctx.ui.notify("JSON args must be an object.", "error");
 							return;
 						}
-						toolArgs = parsed;
+						toolArgs = parsed as Record<string, unknown>;
 					}
+					// Execute exactly once; preview truncation never replays the call.
 					const result = await requirePool().callTool(server, tool, toolArgs);
 					const isError = result.isError === true;
-					ctx.ui.notify(capOutput(contentToText(toPiContent(result))), isError ? "error" : "info");
+					ctx.ui.notify(await previewText(resultToPreviewText(result)), isError ? "error" : "info");
 					return;
 				}
 				const stopMatch = /^stop\s+(\S+)$/.exec(args);
 				if (stopMatch) {
 					const server = stopMatch[1]!;
 					await requirePool().stop(server);
-					ctx.ui.notify(`Stopped MCP server "${server}".`, "info");
+					ctx.ui.notify(await previewText(`Stopped MCP server "${server}".`), "info");
 					return;
 				}
 				ctx.ui.notify(COMMAND_USAGE, "error");
 			} catch (error) {
-				ctx.ui.notify(errorMessage(error), "error");
+				ctx.ui.notify(await previewText(errorMessage(error)), "error");
 			}
 		},
 	});

@@ -36,7 +36,7 @@ function resolveConfigValue(raw: string, description: string): string {
 	if (raw.startsWith("!")) {
 		const command = raw.slice(1);
 		try {
-			return execSync(command, { shell: true, encoding: "utf8" }).trim();
+			return execSync(command, { encoding: "utf8" }).trim();
 		} catch (error) {
 			const detail = error instanceof Error ? error.message.split(/\r?\n/)[0] : String(error);
 			throw new Error(`Failed to resolve ${description} from shell command: ${command} (${detail})`);
