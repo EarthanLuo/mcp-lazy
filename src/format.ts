@@ -1,4 +1,4 @@
-import { MAX_MODEL_TEXT_BYTES, truncateChars } from "./output.ts";
+import { sanitizeText, truncateChars } from "./output.ts";
 import type { LoadedConfig, McpTool, ServerStatus } from "./types.ts";
 
 const MAX_DESCRIPTION_CHARS = 120;
@@ -90,8 +90,8 @@ export function formatToolSignature(tool: Pick<McpTool, "name" | "inputSchema">)
 }
 
 export function firstLine(text: string | undefined, maxChars = MAX_DESCRIPTION_CHARS): string {
-	if (!text) return "";
-	const line = text.split(/\r?\n/).find((entry) => entry.trim().length > 0)?.trim() ?? "";
+	if (!text || typeof text !== "string") return "";
+	const line = sanitizeText(text).split(/\r?\n/).find((entry) => entry.trim().length > 0)?.trim() ?? "";
 	return truncateChars(line, maxChars);
 }
 
@@ -123,7 +123,7 @@ export function formatToolDescription(server: string, tool: McpTool): string {
 		`MCP tool "${tool.name}" on server "${server}":`,
 		`signature: ${formatToolSignature(tool)}`,
 	];
-	if (tool.description?.trim()) {
+	if (typeof tool.description === "string" && tool.description.trim()) {
 		lines.push("description:", tool.description.trim());
 	}
 	if (tool.annotations !== undefined) {
@@ -140,8 +140,11 @@ export function formatStatus(statuses: readonly ServerStatus[] | undefined, load
 	if (statuses.length === 0) lines.push("  none selected for this project");
 	for (const status of statuses) {
 		const parts = [`  ${status.name}: ${status.state}`];
-		if (status.toolCount !== undefined) parts.push(`(${status.toolCount} tools)`);
-		if (status.description) parts.push(`- ${status.description}`);
+		if (status.discovering) parts.push("(discovering tools)");
+		else if (status.toolCount !== undefined) parts.push(`(${status.toolCount} cached tools)`);
+		else if (status.state === "running") parts.push("(not discovered)");
+		if (status.activeCalls) parts.push(`${status.activeCalls} active calls`);
+		if (status.description) parts.push(`- ${firstLine(status.description, 512)}`);
 		lines.push(parts.join(" "));
 		lines.push(`    scope: ${status.scope}, source: ${status.source}`);
 		if (status.error) lines.push(`    error: ${status.error}`);
@@ -157,21 +160,13 @@ export function formatStatus(statuses: readonly ServerStatus[] | undefined, load
 	return lines.join("\n");
 }
 
-export function buildToolDescription(loaded: LoadedConfig): string {
-	const lines = [
-		"Lazy MCP gateway. Servers start on first use and stay connected until stopped or the session ends.",
-		"Actions: list (server status, starts nothing), tools (list one server's tools with compact parameter signatures), describe (show one tool's full inputSchema; starts the server on demand without calling the tool), call (call one tool), stop (close a server).",
-		`Large text results are limited to ${MAX_MODEL_TEXT_BYTES / 1024}KB with head and tail kept; the full text is saved to a temp file when truncated. Images are passed through unchanged.`,
-	];
-	if (loaded.servers.length === 0) {
-		lines.push("No MCP servers are selected for this project.");
-	} else {
-		lines.push("Selected servers:");
-		for (const def of loaded.servers) {
-			const description = firstLine(def.config.description);
-			lines.push(description ? `- ${def.name}: ${description}` : `- ${def.name}`);
-		}
-	}
-	if (loaded.errors.length > 0) lines.push(`${loaded.errors.length} config error(s); see /mcp status.`);
-	return lines.join("\n");
+/** Historical evidence only. In particular, a missing success flag is not evidence of success. */
+export function recordedSummary(details: unknown, isError: boolean, durationMs?: number): string {
+	const record = isRecord(details) ? details : {};
+	const outcome = record.version === 1 && typeof record.outcome === "string" && ["ok", "error", "cancelled", "unknown"].includes(record.outcome)
+		? record.outcome : isError || record.isError === true ? "error" : "unknown";
+	return [outcome, record.truncated === true ? "truncated" : "", durationMs !== undefined ? `${durationMs} ms` : ""].filter(Boolean).join(" · ");
 }
+
+// Register once at factory load so Pi applies the normal tool selection policy.
+export const TOOL_DESCRIPTION = "Project MCP gateway. list: status only; tools: discover; describe: inputSchema; call: execute once; stop: disconnect. Discovery and calls connect on demand. Text: 20 KiB, temp file if available. Never auto-retry unknown outcomes.";

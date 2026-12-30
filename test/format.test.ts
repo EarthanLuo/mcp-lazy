@@ -1,13 +1,21 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
-	buildToolDescription,
+	TOOL_DESCRIPTION,
+	recordedSummary,
 	firstLine,
 	formatCompactSignature,
 	formatToolDescription,
 	formatTools,
 } from "../src/format.ts";
-import type { LoadedConfig, McpTool } from "../src/types.ts";
+import type { McpTool } from "../src/types.ts";
+
+test("rendering legacy records keeps known failures and never infers missing outcomes", () => {
+	assert.equal(recordedSummary({ isError: true, truncated: true, fullOutputPath: "private" }, false), "error · truncated");
+	assert.equal(recordedSummary(undefined, true), "error");
+	assert.equal(recordedSummary({ outcome: "ok", truncated: "false" }, false), "unknown");
+	assert.equal(recordedSummary({ version: 1, outcome: "cancelled" }, true, 0), "cancelled · 0 ms");
+});
 
 test("formatCompactSignature renders required, optional and typed parameters", () => {
 	const schema = {
@@ -133,24 +141,8 @@ test("formatToolDescription shows the full description, annotations and inputSch
 	assert.ok(noSchema.includes("inputSchema:\n(none provided)"));
 });
 
-test("buildToolDescription documents describe and output limits", () => {
-	const loaded: LoadedConfig = {
-		servers: [
-			{
-				name: "docs",
-				config: { command: "node", description: "Documentation tools\nmore" },
-				source: "test",
-				scope: "project",
-			},
-		],
-		errors: [],
-		notes: [],
-	};
-	const text = buildToolDescription(loaded);
-	assert.ok(text.includes("describe"));
-	assert.ok(text.includes("20KB"));
-	assert.ok(text.includes("temp file"));
-	assert.ok(text.includes("Images are passed through unchanged"));
-	assert.ok(text.includes("- docs: Documentation tools"));
-	assert.equal(text.includes("Documentation tools\nmore"), false);
+test("the static declaration documents discovery and limits without adding project data", () => {
+	assert.match(TOOL_DESCRIPTION, /describe: inputSchema/);
+	assert.match(TOOL_DESCRIPTION, /20 KiB.*temp file/);
+	assert.ok(TOOL_DESCRIPTION.length < 300);
 });

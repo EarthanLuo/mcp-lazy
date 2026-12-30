@@ -1,0 +1,10 @@
+{
+  "name": "mcp-lazy-test-tools",
+  "private": true,
+  "dependencies": {
+    "@napi-rs/canvas": "1.2.1",
+    "@xterm/headless": "6.0.0",
+    "node-pty": "1.1.0",
+    "typescript": "5.9.3"
+  }
+}

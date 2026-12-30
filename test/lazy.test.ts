@@ -4,6 +4,17 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { McpServerPool } from "../src/pool.ts";
+import { launchEnvironment } from "../src/pi-mcp.ts";
+
+test("stdio exports only allowlisted variables and explicit templates", (t) => {
+	const marker = "MCP_LAZY_SYNTHETIC_LOCAL_ENV";
+	process.env[marker] = "synthetic";
+	t.after(() => { delete process.env[marker]; });
+	const env = launchEnvironment({ EXPLICIT: "${MCP_LAZY_SYNTHETIC_LOCAL_ENV}" });
+	assert.equal(env.EXPLICIT, "synthetic");
+	assert.equal(env[marker], undefined);
+	assert.throws(() => launchEnvironment({ EXPLICIT: "!synthetic" }), /disabled/);
+});
 
 const FAKE_SERVER_SOURCE = `
 import { writeFileSync } from "node:fs";
@@ -112,7 +123,7 @@ test("a fake stdio MCP server starts on first use, answers a call, and is cleane
 	assert.equal(isProcessAlive(pid), false, "closeAll terminates the server process");
 });
 
-test("a failed start records failed state with stderr and the next call retries", async (t) => {
+test("a failed start records failed state without exposing stderr and the next request reconnects", async (t) => {
 	const dir = tempDir(t);
 	const pool = new McpServerPool(dir);
 	pool.setServers([
@@ -130,18 +141,19 @@ test("a failed start records failed state with stderr and the next call retries"
 
 	await assert.rejects(pool.listTools("broken"), (error: Error) => {
 		assert.match(error.message, /^MCP server "broken" failed to connect: /);
-		assert.ok(error.message.includes("boom from fake server"), error.message);
+		assert.doesNotMatch(error.message, /boom from fake server/);
 		return true;
 	});
 	const failed = pool.list()[0]!;
 	assert.equal(failed.state, "failed");
-	assert.ok((failed.error ?? "").includes("boom from fake server"));
+	assert.ok(failed.error);
+	assert.doesNotMatch(failed.error, /boom from fake server/);
 
 	// A failed server is retried on the next use instead of staying stuck.
 	await assert.rejects(pool.listTools("broken"), /MCP server "broken" failed to connect: /);
 	assert.equal(pool.list()[0]!.state, "failed");
 
-	await assert.rejects(pool.ensureRunning("unknown"), /MCP server "unknown" is not configured for this project\./);
+	await assert.rejects(pool.connect("unknown"), /MCP server "unknown" is not configured for this project\./);
 
 	await pool.closeAll();
 });

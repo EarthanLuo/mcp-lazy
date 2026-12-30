@@ -5,6 +5,7 @@ import { basename, dirname, resolve } from "node:path";
 import { test } from "node:test";
 import {
 	limitText,
+	sanitizeText,
 	saveFullOutput,
 	truncateChars,
 	truncateMiddleText,
@@ -39,6 +40,13 @@ function removeGeneratedOutput(path: string): void {
 	}
 	rmSync(dir, { recursive: true, force: true });
 }
+
+test("sanitizes terminal controls and does not expose save failures", async () => {
+	assert.equal(sanitizeText("a\x1b]0;title\x07b\x1b[31mc\t\n\u202ed"), "abc \nd");
+	const result = await limitText("x".repeat(500), { maxBytes: 300, saveOutput: async () => { throw new Error("secret path /private"); } });
+	assert.equal(result.saveError, "unable to save output");
+	assert.ok(!result.text.includes("secret"));
+});
 
 test("truncateMiddleText leaves text within the budget unchanged", () => {
 	const text = "abc";

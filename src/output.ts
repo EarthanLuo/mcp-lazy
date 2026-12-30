@@ -6,8 +6,6 @@ import { join } from "node:path";
 export const MAX_MODEL_TEXT_BYTES = 20 * 1024;
 /** Limit for `/mcp` command previews. */
 export const MAX_COMMAND_PREVIEW_BYTES = 4000;
-/** Maximum characters kept from an error message in notices/details. */
-export const MAX_ERROR_DETAIL_CHARS = 200;
 
 const TEMP_DIR_PREFIX = "pi-mcp-lazy-";
 const TEMP_FILE_NAME = "output.txt";
@@ -26,6 +24,8 @@ export interface TruncateMiddleResult {
 
 export interface LimitTextOptions {
 	maxBytes: number;
+	imageSummary?: string;
+	savingDisabled?: boolean;
 	/** Writes the full text and returns a path. Failures degrade to a notice instead of failing the result. */
 	saveOutput?: (text: string) => Promise<string>;
 }
@@ -52,32 +52,23 @@ export function countTextLines(text: string): number {
 export function truncateChars(text: string, maxChars: number): string {
 	if (maxChars <= 0) return "";
 	if (text.length <= maxChars) return text;
-	if (maxChars === 1) return "…";
-	const keep = maxChars - 1;
-	let index = 0;
-	let end = 0;
-	let count = 0;
-	while (index < text.length) {
-		if (count === keep) return `${text.slice(0, end)}…`;
-		const code = text.charCodeAt(index);
-		const isPair =
-			code >= 0xd800 &&
-			code <= 0xdbff &&
-			index + 1 < text.length &&
-			text.charCodeAt(index + 1) >= 0xdc00 &&
-			text.charCodeAt(index + 1) <= 0xdfff;
-		index += isPair ? 2 : 1;
-		end = index;
-		count++;
+	let end = 0, count = 0;
+	for (const point of text) {
+		if (++count > maxChars) return `${text.slice(0, end)}…`;
+		if (count < maxChars) end += point.length;
 	}
 	return text;
 }
 
-export function sanitizeErrorText(error: unknown): string {
-	const raw = error instanceof Error ? error.message : String(error);
-	const newline = raw.search(/\r?\n/);
-	const firstLine = (newline >= 0 ? raw.slice(0, newline) : raw).trim();
-	return truncateChars(firstLine || "unknown error", MAX_ERROR_DETAIL_CHARS);
+/** Remove terminal escape sequences and control characters from untrusted text. */
+export function sanitizeText(text: string): string {
+	return text
+		.replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\|$)/g, "")
+		.replace(/\x1b[PX^_][\s\S]*?(?:\x1b\\|$)/g, "")
+		.replace(/(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]/g, "")
+		.replace(/\x1b[ -/]*[@-~]?/g, "")
+		.replace(/\t/g, " ")
+		.replace(/[\x00-\x09\x0b-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, "");
 }
 
 function isUtf8Boundary(buf: Buffer, index: number): boolean {
@@ -172,11 +163,7 @@ export function truncateMiddleText(text: string, maxBytes: number): TruncateMidd
 /** Save full text in a private, uniquely named temp directory with owner-only permissions. */
 export async function saveFullOutput(text: string): Promise<string> {
 	const dir = await mkdtemp(join(tmpdir(), TEMP_DIR_PREFIX));
-	try {
-		await chmod(dir, 0o700);
-	} catch {
-		// chmod is not meaningful on every platform (for example Windows).
-	}
+	if (process.platform !== "win32") await chmod(dir, 0o700);
 	const filePath = join(dir, TEMP_FILE_NAME);
 	await writeFile(filePath, text, { encoding: "utf8", mode: 0o600, flag: "wx" });
 	return filePath;
@@ -184,6 +171,7 @@ export async function saveFullOutput(text: string): Promise<string> {
 
 /** Limit text to `maxBytes` total UTF-8 bytes, including header, marker, footer and saved path. */
 export async function limitText(text: string, options: LimitTextOptions): Promise<LimitedText> {
+	text = sanitizeText(text);
 	const budget = Math.max(0, Math.floor(options.maxBytes));
 	const buf = Buffer.from(text, "utf8");
 	const totalBytes = buf.length;
@@ -194,19 +182,22 @@ export async function limitText(text: string, options: LimitTextOptions): Promis
 
 	let fullOutputPath: string | undefined;
 	let saveError: string | undefined;
-	if (options.saveOutput) {
+	if (options.saveOutput && !options.savingDisabled) {
 		try {
-			fullOutputPath = await options.saveOutput(text);
+			fullOutputPath = sanitizeText(await options.saveOutput(text)).replace(/\n/g, " ");
 		} catch (error) {
-			saveError = sanitizeErrorText(error);
+			saveError = error instanceof Error && ((error as NodeJS.ErrnoException).code === "ENOSPC" || /^disk full(?:\n|$)/i.test(error.message))
+				? "disk full" : "unable to save output";
 		}
-	} else {
+	} else if (!options.savingDisabled) {
 		saveError = "no temporary file writer available";
 	}
 
-	const header = `Warning: output truncated (original ${totalBytes} bytes, ${totalLines} lines; showing head and tail).`;
+	const header = `Warning: output truncated (original ${totalBytes} bytes, ${totalLines} lines; showing head and tail).` +
+		(options.imageSummary ? `\nImages (not saved): ${options.imageSummary}.` : "");
 	const footer = fullOutputPath
 		? `[Full output: ${fullOutputPath}]`
+		: options.savingDisabled ? "[Full text not saved: temporary files disabled.]"
 		: `[Full output could not be saved: ${saveError ?? "unknown error"}]`;
 	const overhead = Buffer.byteLength(header, "utf8") + 4 + Buffer.byteLength(footer, "utf8");
 	const limited =

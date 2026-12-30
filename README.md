@@ -1,53 +1,98 @@
 # mcp-lazy
 
-A Pi 1.10 extension that replaces built-in MCP loading with a lazy MCP gateway. It starts no MCP server at session start. Each trusted project exposes only the servers it selects, and a server connects on first use. `settings.json` disables `builtin:mcp`.
+**See which MCP servers a Pi project can use, then start only the one you need.**
 
-## Behavior
+Suppose you want to try a local echo tool without launching every server in your global configuration. Open `/mcp`. The project below selected just `echo-fixture`. It is still stopped. Opening a row or viewing status does not start a process, contact a server or prompt a model.
 
-- Session start never starts an MCP server.
-- A trusted project exposes only the servers its project config defines or selects. Unselected servers in the global `mcp.json` stay hidden.
-- A server connects on first use and keeps the connection until `stop` or session shutdown.
-- An untrusted project ignores project config, exposes zero servers, and reports a note in the status output.
+![Pi lists one selected, stopped echo server and a View status option](assets/mcp-servers.png)
 
-## Configuration
+## Try the echo server without a model
 
-The global file is `<agentDir>/mcp.json`. Its `mcpServers` map defines servers, and none of them are exposed by default.
+Use a local checkout of **0.2.0**. This revision is not an npm release. Tested with Pi **1.12.0**, Node **22.24.0**, npm **10.9.9** and Windows 10 x64. Node 22.19+ is required. Other hosts and platforms have not been verified.
 
-The loader reads project files only for a trusted project: `<cwd>/.mcp.json`, then `<cwd>/.pi/mcp.json`. A later file replaces an earlier entry with the same name.
+**The menu is read-only by default.** Pi 1.12 commands do not go through model `tool_call` and `tool_result` hooks. Set `MCP_LAZY_MENU_LIVE=1` only when you want the operator to make direct connections, discover tools, call them or stop a server. Project JSON cannot enable this. The model tool is independent: it remains subject to Pi's active tool set and hooks, not the human confirmation dialog.
 
-A project can select a global server in two ways:
-
-- The top-level `"servers": ["name", ...]` array. Project files union the array in order.
-- An entry in `mcpServers` with override fields only, with no `command`, `url`, or `type`, such as `{ "enabled": true, "timeout": 30 }`. The loader merges it with the global entry as `{...global, ...override}` and selects that server. A missing global target reports an error.
-
-A project `mcpServers` entry with `command` or `url` defines a project server and replaces a global server with the same name. Entries with `enabled: false` are dropped after merging. `env` and `headers` values support `${VAR}` expansion and whole-value `!command`. A missing variable reports an error. `command`, `args`, and `cwd` support `~`. The loader records invalid entries in `errors`, skips them, and keeps valid siblings. It ignores missing files, reports JSON parse and shape errors, and strips a UTF-8 BOM.
-
-## Tools and command
-
-- `mcp` tool: `list` shows status without starting a server; `tools` lists one server's tools with compact parameter signatures; `describe` shows one tool's full description, annotations, and `inputSchema`; `call` calls a tool with a JSON object argument; `stop` closes one server. `tools` and `describe` start only the selected server on demand, reuse the cached connection, and `describe` never invokes the target tool.
-- `/mcp` command: no argument or `status`; `tools <server>`; `describe <server> <tool>`; `call <server> <tool> [json-args]`; `stop <server>`.
-- Large text returned to the model is limited to 20 KB total (headers, middle marker, footer, and temp path included). The head and tail are kept on UTF-8 code point boundaries. When truncated, the full text is saved in a private, uniquely named temp directory (`pi-mcp-lazy-*`, owner-only permissions) whose path appears in the result; if saving fails, the result degrades to a notice instead of failing. Images are passed through unchanged and are never truncated or written to the temp file.
-- `call` limits all text blocks together, including `structuredContent` fallback text and error results, and never replays the tool call to recover output. Tool result `details` keep only small metadata, counts, and truncation paths, not the full text. When `list` or `tools` is truncated, its details replace full server descriptions/errors or the full tool name list with concise counts.
-- `/mcp` command previews are limited to 4000 bytes total with the same UTF-8-safe truncation and temp-file fallback for truncated previews.
-
-## Files
-
-| File | Role |
-| --- | --- |
-| `index.ts` | Pi extension shell with the `/mcp` command, the `mcp` tool, and session handlers. |
-| `src/types.ts` | Shared types. |
-| `src/config.ts` | Synchronous config loader and selection rules with no Pi dependency. |
-| `src/format.ts` | Compact tool signatures, tool/describe/status formatting, and truncation-safe description helpers. |
-| `src/gateway.ts` | MCP tool action executor: lazy server access, result conversion, text limits, and safe metadata. |
-| `src/output.ts` | UTF-8-safe middle truncation, total output byte budgets, degraded notices, and secure temp-file saving. |
-| `src/pi-mcp.ts` | Dynamic loader for `@earendil-works/pi-mcp` from the Pi install. |
-| `src/pool.ts` | Lazy connection pool for state, start, tool calls, stop, and shutdown. |
-| `test/*.test.ts` | Config rules, pure truncation/format boundaries, lazy start and fake stdio gateway coverage, and real `aoci` check. |
-
-## Tests
+From the checkout root in Bash or Git Bash, create a fresh demo project and a private Pi configuration for this trial. The only server runs the included [echo fixture](test/fixtures/echo.mjs) with your Node executable. No API key is needed.
 
 ```bash
-npm test
+npm ci --ignore-scripts
+repo=$(node -p 'process.cwd()')
+demo=$(mktemp -d)
+node -e '
+  const fs = require("node:fs"), path = require("node:path");
+  const dir = path.join(process.argv[1], ".pi");
+  fs.mkdirSync(dir);
+  const echo = { command: process.execPath, args: [path.resolve("test/fixtures/echo.mjs")], description: "Echo text locally." };
+  fs.writeFileSync(path.join(dir, "mcp.json"), JSON.stringify({ mcpServers: { "echo-fixture": echo } }), { flag: "wx" });
+' "$demo"
+(cd "$demo" && MCP_LAZY_MENU_LIVE=1 pi --offline -ne -e "$repo" --agent-dir "$demo/agent")
 ```
 
-`test/aoci.test.ts` needs `MCP_LAZY_TEST_REPO` (a repo containing `.aoci` state) and `MCP_LAZY_TEST_AOCI_BIN` (path to the `aoci` binary). The test is skipped when either variable is unset or its path does not exist. The other tests use local temp workspaces and simulated stdio MCP servers; they do not require network access or change any Pi settings.
+Review the generated `.pi/mcp.json` and trust **only this demo** if prompted. `-ne` disables other extensions for this run; the explicit `-e` still loads this checkout. The demo directory is left at `$demo`.
+
+1. Open `/mcp` → `echo-fixture` → **Connect**. This starts the process and completes the handshake, without listing any tools.
+2. Choose **Discover tools**. You should see two cached tools. Press Enter on `echo`, then **View schema** to check the required `text` field.
+3. Go back with Esc. Choose **Call tool**, enter `{"text":"hello"}`, review the target and select **Send call**. Expect `echo: hello`. Enter on the default **Cancel** sends nothing.
+4. Back at the server, **Browse cached tools** is local. **Refresh tools** requests a new list. **Stop server** requires confirmation and interrupts outstanding calls. Esc at the root exits the menu; `/quit` exits Pi.
+
+![The cached tool picker shows echo with a required string and empty_error with no arguments](assets/mcp-tools.png)
+
+Both images are crops of real Pi 1.12.0 dark-theme terminal cells, captured via Windows ConPTY with the live menu enabled, a synthetic server and a simulated provider. The menu actions themselves sent no model requests.
+
+## Keep it installed
+
+From the checkout root, after installing dependencies:
+
+```bash
+pi install ./
+```
+
+This registers a local package in Pi settings. Keep the checkout in place. If already registered, do not add it a second time. Start Pi in your project, or use `/reload` after changing an installed checkout or its configuration. Restart Pi to change process environment flags. Re-run `npm ci --ignore-scripts` after dependency changes.
+
+On Pi 1.12.0, registering `/mcp` at extension load replaces Pi's built-in MCP extension automatically. For a fail-closed setup if this package ever fails to load, also include `"-builtin:mcp"` in the existing `extensions` array in Pi settings. Do not enable a competing `/mcp` or force the built-in back on. `--no-mcp` disables **only the built-in**, not this package. The separate shell command `pi mcp` is not routed through this gateway.
+
+## Choose servers for a project
+
+A global `<agentDir>/mcp.json` can define a reusable `mcpServers` map. None of those servers is selected by default. In a **trusted** project, put this in `.pi/mcp.json` to select an existing global `echo-fixture`:
+
+```json
+{ "servers": ["echo-fixture"] }
+```
+
+Alternatively, define the server directly in that project's `mcpServers`, like the demo. A complete definition replaces a global one. An entry with only `enabled`, `timeout` or `description` selects and overrides the global definition; it cannot re-enable a globally disabled server. A disabled or invalid project entry never falls back to a same-named global server. **View status** explains selection errors without printing raw config or stderr.
+
+**Upgrading from 0.1.0:** a bare `.mcp.json` does not trigger Pi's project trust prompt. Move the selection to `.pi/mcp.json`, or explicitly add `"includeDotMcp": true` there after reviewing the legacy file. With that opt-in, `.mcp.json` is read first, `.pi/mcp.json` replaces same-named entries, and `servers` arrays are unioned. A malformed selected project file blocks selection. Untrusted projects expose nothing. Old `/mcp call …` and other command arguments now just open the root menu; they never execute.
+
+## Ask the model instead
+
+With a model configured, try:
+
+> Use `mcp` with `action: list` to show the selected servers and their states. Do not connect, discover tools or call anything.
+
+Then, in the demo project or one with the same fixture:
+
+> Use `mcp` to describe `echo` on `echo-fixture`. If it accepts a string `text`, call it once with `{"text":"hello"}`. Report the response and stop the server. Do not retry a failed or uncertain call.
+
+The model sees one gateway, not a tool per server. `list` is local; `tools` requests a current catalog; `describe` uses a valid snapshot or discovers one; `call` checks the advertised name and arguments before dispatch; `stop` disconnects. Only the selected server can start. Headless sessions can use the tool; `/mcp` needs the main interactive TUI. A marked `PI_SUBAGENT_CHILD=1` process gets neither a callable gateway nor an operator menu.
+
+## What runs and what persists?
+
+- **Trust matters.** Stdio commands run with your OS permissions and receive the workspace root. They are not sandboxed. HTTP receives requests and configured headers, not a workspace root capability. Discovery may itself start code, contact a service or cost money. Tools can change remote data. Treat returned text and schemas as untrusted input.
+- **A timeout is not an undo.** Esc can cancel waiting, not reverse a dispatched call. If the outcome is unknown, inspect the destination before deciding whether to repeat anything. The gateway does not replay calls to reconnect, recover output or display history.
+- **Model calls are recorded.** Arguments, returned text, supported images and any temporary path may enter Pi sessions and model context. Do not put secrets in tool arguments, descriptions or returned data. The menu does not send drafts or results to the model or write its previews to disk.
+- **Large model results:** text is limited to 20 KiB, keeping the head and tail. By default the full normalized text is written once to a unique `pi-mcp-lazy-*` directory under the OS temp directory. It can contain sensitive data and remains until separately removed. Set `MCP_LAZY_NO_SAVE=1` before launch to disable this. Images are never written by the overflow writer. Saving failures produce a notice, not another call. Menu previews are limited to 4,000 bytes.
+- **History is evidence, not execution.** Expand recorded tool rows with Pi's tool expansion shortcut (default Ctrl+O). This never reads an overflow file or queries a server. Tree navigation, reload, session replacement and exit close live connections. Nothing reconnects just because a record is visible.
+
+<details>
+<summary>Good to know: supported configuration and limits</summary>
+
+- Stdio: `command`, optional string `args` array, `cwd`, and string-valued `env`. `~` at the start of a path is supported. Child processes inherit a small platform environment, not all of Pi's variables.
+- Streamable HTTP: `url`, optional string-valued `headers`, HTTPS except for loopback HTTP. No URL userinfo, redirects, legacy SSE transport, OAuth, `!command` expansion or permission/exposure fields. `${VAR}` in headers or env is allowed only in global definitions and resolved at connection time. Never commit secret values.
+- Protocol: `auto` (default) or `2026-07-28`. `timeout` is in seconds per phase, 0.001–3600, default 60. There is no background HTTP subscription; HTTP snapshots expire after 60 seconds. Choose Refresh for a new snapshot sooner. A stale menu selection must be reviewed again.
+- Up to 1 MiB per config file, 16 live servers, 32 operations per server, 2,048 tools / 4 MiB per catalog and 256 KiB per argument object. Server names use 1–128 ASCII letters, digits, `_` or `-`; tool names may also contain `.`.
+- Up to four PNG, JPEG, GIF or WebP images within 4 MiB of combined base64. Header and dimension checks are not full image decoding. Omitted blocks are counted. The TUI uses image placeholders.
+- This is a project gateway, not a full replacement for Pi's dynamic MCP registration, resources, prompts or authentication flows. See the [migration notes](CHANGELOG.md) before switching.
+
+</details>
+
+[Design](PHILOSOPHY.md) · [Development and verification](DEVELOPMENT.md) · [Changelog](CHANGELOG.md) · [Issues](https://github.com/EarthanLuo/mcp-lazy/issues)

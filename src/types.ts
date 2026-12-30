@@ -1,21 +1,20 @@
-export interface StdioServerConfig {
-	command: string;
-	args?: string[];
-	env?: Record<string, string>;
-	cwd?: string;
+interface BaseConfig {
 	timeout?: number;
 	protocol?: string;
 	description?: string;
 	enabled?: boolean;
 }
 
-export interface HttpServerConfig {
+export interface StdioServerConfig extends BaseConfig {
+	command: string;
+	args?: string[];
+	env?: Record<string, string>;
+	cwd?: string;
+}
+
+export interface HttpServerConfig extends BaseConfig {
 	url: string;
 	headers?: Record<string, string>;
-	timeout?: number;
-	protocol?: string;
-	description?: string;
-	enabled?: boolean;
 }
 
 export type ServerConfig = StdioServerConfig | HttpServerConfig;
@@ -33,7 +32,7 @@ export interface LoadedConfig {
 	notes: string[];
 }
 
-export type PoolServerState = "stopped" | "starting" | "running" | "failed";
+export type PoolServerState = "stopped" | "starting" | "running" | "stopping" | "failed";
 
 export interface ServerStatus {
 	name: string;
@@ -42,6 +41,8 @@ export interface ServerStatus {
 	description?: string;
 	state: PoolServerState;
 	toolCount?: number;
+	discovering?: boolean;
+	activeCalls?: number;
 	error?: string;
 }
 
@@ -54,7 +55,10 @@ export interface McpTool {
 
 export interface McpContentBlock {
 	type: string;
-	[key: string]: unknown;
+	text?: unknown;
+	data?: unknown;
+	mimeType?: unknown;
+	resource?: unknown;
 }
 
 export interface McpCallToolResult {
@@ -63,44 +67,24 @@ export interface McpCallToolResult {
 	isError?: boolean;
 }
 
-export interface McpTransportLike {
+/** No transport escapes into the gateway or UI. The owner closes this handle once. */
+export interface Connection {
+	connect(): Promise<void>;
+	listTools(signal: AbortSignal): Promise<McpTool[]>;
+	callTool(name: string, args: Record<string, unknown>, signal: AbortSignal): Promise<McpCallToolResult>;
+	onClose(callback: () => void): () => void;
+	onToolsChanged(callback: () => void): () => void;
 	close(): Promise<void>;
-	readonly stderr?: string;
 }
 
-export interface McpClientLike {
-	readonly serverCapabilities?: { tools?: unknown };
-	connect(transport: unknown): Promise<unknown>;
-	listTools(): Promise<McpTool[]>;
-	callTool(name: string, args?: Record<string, unknown>): Promise<McpCallToolResult>;
-	close(): Promise<void>;
-	onClose(listener: () => void): () => void;
-}
+/** Only constant diagnostics and validated identifiers belong in this error. */
+export class GatewayError extends Error {
+	readonly code: "invalid" | "denied" | "rejected" | "cancelled" | "timeout" | "disconnected" | "failed" | "unavailable";
+	readonly dispatched: boolean;
 
-export interface McpClientOptionsLike {
-	name: string;
-	version: string;
-	protocol?: string;
-	requestTimeoutMs?: number;
-	connectTimeoutMs?: number;
-	roots?: { uri: string; name: string }[];
-}
-
-export interface StdioTransportOptionsLike {
-	command: string;
-	args?: string[];
-	cwd?: string;
-	env?: Record<string, string>;
-	stderr?: "pipe" | "inherit";
-}
-
-export interface StreamableHttpTransportOptionsLike {
-	url: string;
-	headers?: Record<string, string>;
-}
-
-export interface PiMcpModule {
-	McpClient: new (options: McpClientOptionsLike) => McpClientLike;
-	StdioTransport: new (options: StdioTransportOptionsLike) => McpTransportLike;
-	StreamableHttpTransport: new (options: StreamableHttpTransportOptionsLike) => McpTransportLike;
+	constructor(code: GatewayError["code"], message: string, dispatched = false) {
+		super(message);
+		this.code = code;
+		this.dispatched = dispatched;
+	}
 }

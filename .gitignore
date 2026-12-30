@@ -1,0 +1,5 @@
+node_modules/
+test/.tools/*
+!test/.tools/package.json
+!test/.tools/package-lock.json
+test/.pi-smoke-*/

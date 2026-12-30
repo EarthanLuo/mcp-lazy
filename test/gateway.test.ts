@@ -7,6 +7,7 @@ import { executeMcpTool } from "../src/gateway.ts";
 import { McpServerPool } from "../src/pool.ts";
 import type { LoadedConfig, ServerDefinition } from "../src/types.ts";
 
+const PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
 const FAKE_SERVER_SOURCE = `
 import { appendFileSync } from "node:fs";
 import { createInterface } from "node:readline";
@@ -83,7 +84,7 @@ createInterface({ input: process.stdin, crlfDelay: Infinity }).on("line", (line)
         content: [
           { type: "text", text: "first-text-block" },
           { type: "text", text: "BIG-" + "🦀".repeat(7000) + "-END" },
-          { type: "image", data: "IMAGE_BASE64_SENTINEL_" + "A".repeat(5000), mimeType: "image/png" },
+          { type: "image", data: "${PNG}", mimeType: "image/png" },
         ],
       };
     } else if (name === "structured") {
@@ -174,6 +175,14 @@ function readLog(path: string): string[] {
 		.filter(Boolean);
 }
 
+function savedPath(result: Awaited<ReturnType<typeof executeMcpTool>>): string {
+	assert.equal(result.details.saved, true);
+	assert.ok(!("fullOutputPath" in result.details), "persistent metadata should not duplicate machine paths");
+	const path = textOf(result).match(/\[Full output: (.+)\]$/)?.[1];
+	assert.ok(path, "the returned preview must point to the complete output");
+	return path;
+}
+
 function trackOutput(t: TestContext, path: unknown): void {
 	if (typeof path !== "string") return;
 	const file = resolve(path);
@@ -208,9 +217,8 @@ test("tools shows compact signatures and describe shows full schema without call
 	assert.ok(toolsText.includes("- describeMe(query: string, filters?: string[]): First line"));
 	assert.equal(toolsText.includes("Full second line for describe"), false);
 	assert.deepEqual(toolsResult.details, {
-		server: "fake",
-		tools: ["echo", "describeMe", "big", "multi", "structured", "errBig", "hugeSchema"],
-		isError: false,
+		version: 1, action: "tools", server: "fake", tools: 7,
+		before: "stopped", after: "running", isError: false, outcome: "ok", textBytes: Buffer.byteLength(toolsText),
 	});
 	assert.equal(readLog(fake.startLog).length, 1);
 	assert.equal(existsSync(other.startLog), false, "only the selected server starts");
@@ -229,7 +237,10 @@ test("tools shows compact signatures and describe shows full schema without call
 	assert.ok(describeText.includes('"additionalProperties": false'));
 	assert.ok(describeText.includes('"readOnlyHint": true'));
 	assert.ok(describeText.includes("inputSchema:"));
-	assert.deepEqual(describeResult.details, { server: "fake", tool: "describeMe", isError: false });
+	assert.deepEqual(describeResult.details, {
+		version: 1, action: "describe", server: "fake", tool: "describeMe", tools: 7,
+		before: "running", after: "running", isError: false, outcome: "ok", textBytes: Buffer.byteLength(describeText),
+	});
 	assert.equal(readLog(fake.callLog).length, 0, "describe must not call the target tool");
 	assert.equal(readLog(fake.startLog).length, 1, "describe reuses the cached connection");
 
@@ -252,6 +263,53 @@ test("tools shows compact signatures and describe shows full schema without call
 	assert.match(textOf(missingArgs), /describe action requires a tool name/);
 });
 
+test("invalid and operator-only model actions cannot start a server; basic schema mismatches never dispatch", async (t) => {
+	const dir = tempDir();
+	const script = join(dir, "fake-server.mjs");
+	writeFileSync(script, FAKE_SERVER_SOURCE);
+	const fake = makeServer(dir, "fake", script);
+	const pool = setupPool(t, dir, [fake.def]);
+	const call = { action: "call", server: "fake", tool: "echo" };
+	for (const input of [
+		{ action: "connect", server: "fake" }, { action: "refresh", server: "fake" },
+		{ ...call, server: "unselected" }, { ...call, args: [] }, { ...call, args: null },
+		{ ...call, args: { text: Infinity } }, { ...call, args: { text: "🙂".repeat(66000) } },
+		{ ...call, extra: "unexpected" }, { action: "list", server: "fake" },
+	]) {
+		const result = await executeMcpTool(pool, EMPTY_LOADED, input);
+		assert.equal(result.isError, true);
+		assert.equal(result.details.outcome, "error");
+	}
+	assert.equal(existsSync(fake.startLog), false);
+	for (const args of [{}, { text: 3 }, { text: "test", extra: true }]) {
+		const result = await executeMcpTool(pool, EMPTY_LOADED, { ...call, args });
+		assert.equal(result.details.code, "invalid");
+		assert.match(textOf(result), /inputSchema/);
+	}
+	assert.equal(existsSync(fake.callLog), false);
+	const valid = await executeMcpTool(pool, EMPTY_LOADED, { ...call, args: { text: "test" } });
+	assert.equal(textOf(valid), "echo: test");
+	assert.deepEqual(readLog(fake.callLog), ["echo"]);
+});
+
+test("operator previews do not persist full output or silently repeat the call", async (t) => {
+	const dir = tempDir();
+	const script = join(dir, "fake-server.mjs");
+	writeFileSync(script, FAKE_SERVER_SOURCE);
+	const fake = makeServer(dir, "fake", script);
+	const pool = setupPool(t, dir, [fake.def]);
+	const catalog = await pool.listTools("fake");
+	let writes = 0;
+	const result = await executeMcpTool(pool, EMPTY_LOADED, { action: "call", server: "fake", tool: "big" }, {
+		caller: "operator", catalog, saveOutput: async () => { writes++; return "unwanted"; },
+	});
+	assert.equal(result.details.outcome, "ok");
+	assert.equal(result.details.saved, false);
+	assert.equal(writes, 0);
+	assert.ok(Buffer.byteLength(textOf(result)) <= 4000);
+	assert.deepEqual(readLog(fake.callLog), ["big"]);
+});
+
 test("call truncates large unicode output once, keeps head and tail, and saves the full text", async (t) => {
 	const dir = tempDir();
 	const script = join(dir, "fake-server.mjs");
@@ -270,8 +328,7 @@ test("call truncates large unicode output once, keeps head and tail, and saves t
 	assert.ok(text.includes("chars truncated"));
 	assert.equal(text.includes("\uFFFD"), false);
 	assert.equal(result.details.truncated, true);
-	const fullOutputPath = result.details.fullOutputPath;
-	assert.equal(typeof fullOutputPath, "string");
+	const fullOutputPath = savedPath(result);
 	trackOutput(t, fullOutputPath);
 	assert.ok(text.includes(`[Full output: ${fullOutputPath}]`));
 	assert.equal(JSON.stringify(result.details).includes("HEAD-"), false, "details must not duplicate the full text");
@@ -302,16 +359,15 @@ test("call limits combined text blocks, preserves images untouched and never sav
 	assert.equal(imageItem.type, "image");
 	if (imageItem.type === "image") {
 		assert.equal(imageItem.mimeType, "image/png");
-		assert.equal(imageItem.data, `IMAGE_BASE64_SENTINEL_${"A".repeat(5000)}`);
+		assert.equal(imageItem.data, PNG);
 	}
 	assert.equal(result.details.truncated, true);
-	const fullOutputPath = result.details.fullOutputPath;
-	assert.equal(typeof fullOutputPath, "string");
+	const fullOutputPath = savedPath(result);
 	trackOutput(t, fullOutputPath);
-	assert.equal(JSON.stringify(result.details).includes("IMAGE_BASE64_SENTINEL_"), false);
+	assert.equal(JSON.stringify(result.details).includes(PNG), false);
 	const fullText = readFileSync(fullOutputPath as string, "utf8");
 	assert.equal(fullText, `first-text-block\nBIG-${"🦀".repeat(7000)}-END`);
-	assert.equal(fullText.includes("IMAGE_BASE64_SENTINEL_"), false, "images are not written to the text temp file");
+	assert.equal(fullText.includes(PNG), false, "images are not written to the text temp file");
 	assert.deepEqual(readLog(fake.callLog), ["multi"]);
 });
 
@@ -334,7 +390,7 @@ test("structuredContent fallback and error results are limited", async (t) => {
 	assert.ok(structuredText.includes("STRUCT-"));
 	assert.ok(structuredText.includes("-DONE"));
 	assert.equal(structured.details.truncated, true);
-	const structuredPath = structured.details.fullOutputPath;
+	const structuredPath = savedPath(structured);
 	assert.equal(typeof structuredPath, "string");
 	trackOutput(t, structuredPath);
 	const structuredJson = JSON.parse(readFileSync(structuredPath as string, "utf8"));
@@ -360,7 +416,7 @@ test("structuredContent fallback and error results are limited", async (t) => {
 	assert.ok(errorText.includes("ERR-"));
 	assert.ok(errorText.includes("-ENDERR"));
 	assert.ok(errorText.includes("chars truncated"));
-	const errorPath = error.details.fullOutputPath;
+	const errorPath = savedPath(error);
 	assert.equal(typeof errorPath, "string");
 	trackOutput(t, errorPath);
 	assert.equal(readFileSync(errorPath as string, "utf8"), `ERR-${"错".repeat(10000)}-ENDERR`);
@@ -390,8 +446,8 @@ test("save failure degrades to a notice without replaying the tool call", async 
 	assert.ok(text.includes("[Full output could not be saved: disk full]"));
 	assert.equal(result.isError, undefined);
 	assert.equal(result.details.truncated, true);
-	assert.equal(result.details.fullOutputPath, undefined);
-	assert.equal(result.details.fullOutputError, "disk full");
+	assert.equal(result.details.saved, false);
+	assert.ok(!JSON.stringify(result.details).includes("disk full"));
 	assert.deepEqual(readLog(fake.callLog), ["big"], "a failed temp write must not replay the call");
 });
 
@@ -410,7 +466,7 @@ test("tools and describe truncate large default outputs and save their full text
 	assert.equal(manyResult.details.truncated, true);
 	assert.equal(manyResult.details.tools, 240);
 	assert.equal(Array.isArray(manyResult.details.tools), false);
-	const manyPath = manyResult.details.fullOutputPath;
+	const manyPath = savedPath(manyResult);
 	assert.equal(typeof manyPath, "string");
 	trackOutput(t, manyPath);
 	const manyFull = readFileSync(manyPath as string, "utf8");
@@ -428,7 +484,7 @@ test("tools and describe truncate large default outputs and save their full text
 	assert.ok(Buffer.byteLength(describeText, "utf8") <= 20 * 1024);
 	assert.ok(describeText.includes("chars truncated"));
 	assert.equal(describeResult.details.truncated, true);
-	const describePath = describeResult.details.fullOutputPath;
+	const describePath = savedPath(describeResult);
 	assert.equal(typeof describePath, "string");
 	trackOutput(t, describePath);
 	const describeFull = readFileSync(describePath as string, "utf8");
@@ -452,16 +508,15 @@ test("truncated list details use concise counts instead of full descriptions and
 		notes: [`N${"n".repeat(200)}`],
 	};
 
-	const result = await executeMcpTool(pool, loaded, { action: "list" }, { maxTextBytes: 150 });
+	const result = await executeMcpTool(pool, loaded, { action: "list" }, { maxTextBytes: 320 });
 	const text = textOf(result);
-	assert.ok(Buffer.byteLength(text, "utf8") <= 150);
+	assert.ok(Buffer.byteLength(text, "utf8") <= 320);
 	assert.equal(result.details.truncated, true);
 	assert.equal(result.details.servers, 1);
 	assert.equal(Array.isArray(result.details.servers), false);
 	assert.equal(JSON.stringify(result.details).includes("D".repeat(50)), false);
 	assert.equal(JSON.stringify(result.details).includes("E".repeat(50)), false);
-	const fullOutputPath = result.details.fullOutputPath;
-	assert.equal(typeof fullOutputPath, "string");
+	const fullOutputPath = savedPath(result);
 	trackOutput(t, fullOutputPath);
 	const fullText = readFileSync(fullOutputPath as string, "utf8");
 	assert.ok(fullText.includes("D".repeat(500)));

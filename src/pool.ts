@@ -1,246 +1,333 @@
-import { execSync } from "node:child_process";
-import { homedir } from "node:os";
-import { basename, join, resolve } from "node:path";
-import { pathToFileURL } from "node:url";
-import { loadPiMcp } from "./pi-mcp.ts";
-import type {
-	McpCallToolResult,
-	McpClientLike,
-	McpTool,
-	McpTransportLike,
-	ServerDefinition,
-	ServerStatus,
-} from "./types.ts";
+import { createConnection } from "./pi-mcp.ts";
+import { GatewayError, type Connection, type McpCallToolResult, type McpTool, type ServerDefinition, type ServerStatus } from "./types.ts";
 
-interface RunningServer {
-	client: McpClientLike;
-	tools: McpTool[];
+export const TOOL_NAME = /^[A-Za-z0-9_.-]{1,128}$/;
+const MAX_LIVE = 16;
+const MAX_OPERATIONS = 32;
+const HTTP_CACHE_MS = 60_000;
+const INCOMPLETE = "MCP shutdown incomplete. Check the server process.";
+
+interface Discovery {
+	controller: AbortController;
+	work: Promise<McpTool[]>;
+	waiters: number;
 }
 
-type ServerState =
-	| { state: "stopped" }
-	| { state: "starting"; promise: Promise<RunningServer> }
-	| { state: "running"; client: McpClientLike; tools: McpTool[] }
-	| { state: "failed"; error: string };
+interface Slot {
+	definition: ServerDefinition;
+	life: AbortController;
+	opening?: Promise<void>;
+	connection?: Connection;
+	unsubscribe?: () => void;
+	listing?: Discovery;
+	catalog?: McpTool[];
+	expires?: number;
+	revision: number;
+	closing?: Promise<void>;
+	users: number;
+	calls: number;
+}
 
-function expandHome(value: string): string {
-	if (value === "~") return homedir();
-	if (value.startsWith("~/") || (process.platform === "win32" && value.startsWith("~\\"))) {
-		return join(homedir(), value.slice(2));
+function check(signal?: AbortSignal): void {
+	if (signal?.aborted) throw new GatewayError("cancelled", "MCP operation cancelled.");
+}
+
+/** An individual waiter can leave without cancelling a shared operation. */
+async function wait<T>(work: Promise<T>, signal?: AbortSignal): Promise<T> {
+	if (!signal) return work;
+	const { promise, reject } = Promise.withResolvers<never>();
+	const abort = () => reject(new GatewayError("cancelled", "MCP operation cancelled."));
+	signal.addEventListener("abort", abort, { once: true });
+	if (signal.aborted) abort();
+	try {
+		return await Promise.race([work, promise]);
+	} finally {
+		signal.removeEventListener("abort", abort);
 	}
-	return value;
 }
 
-/** Expand a config value: whole-value "!command" runs a shell command, otherwise ${VAR} is replaced. */
-function resolveConfigValue(raw: string, description: string): string {
-	if (raw.startsWith("!")) {
-		const command = raw.slice(1);
-		try {
-			return execSync(command, { encoding: "utf8" }).trim();
-		} catch (error) {
-			const detail = error instanceof Error ? error.message.split(/\r?\n/)[0] : String(error);
-			throw new Error(`Failed to resolve ${description} from shell command: ${command} (${detail})`);
+// The MCP client's request timer does not cover imports, transport startup, notifications or all pages together.
+async function bounded<T>(ms: number, signals: AbortSignal[], run: (signal: AbortSignal) => Promise<T>): Promise<T> {
+	const timer = new AbortController();
+	const signal = AbortSignal.any([...signals, timer.signal]);
+	const timeout = setTimeout(() => timer.abort(), ms);
+	try {
+		check(signal);
+		return await wait(run(signal), signal);
+	} catch (error) {
+		if (timer.signal.aborted || (error instanceof Error && error.name === "McpTimeoutError")) {
+			throw new GatewayError("timeout", "MCP operation timed out.");
 		}
+		throw error;
+	} finally {
+		clearTimeout(timeout);
 	}
-	return raw.replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g, (_match, name: string) => {
-		const value = process.env[name];
-		if (value === undefined || value === "") {
-			throw new Error(`Failed to resolve ${description} from environment variable: ${name}`);
+}
+
+// Reject common argument mistakes without evaluating server-provided regexes, refs or code.
+// The server remains responsible for full JSON Schema validation.
+function checkArguments(schema: unknown, args: Record<string, unknown>): void {
+	if (!schema || typeof schema !== "object") return;
+	const { required, properties, additionalProperties } = schema as Record<string, unknown>;
+	const invalid = () => { throw new GatewayError("invalid", "Arguments do not match the tool inputSchema. Nothing sent."); };
+	if (Array.isArray(required) && required.some((key) => typeof key === "string" && !Object.hasOwn(args, key))) invalid();
+	if (!properties || typeof properties !== "object") return;
+	for (const [key, value] of Object.entries(args)) {
+		if (!Object.hasOwn(properties, key)) {
+			if (additionalProperties === false && !("patternProperties" in schema)) invalid();
+			continue;
 		}
-		return value;
-	});
-}
-
-function resolveEnv(env: Record<string, string> | undefined, serverName: string): Record<string, string> {
-	const resolved: Record<string, string> = {};
-	for (const [key, value] of Object.entries(env ?? {})) {
-		resolved[key] = resolveConfigValue(value, `MCP server "${serverName}" env "${key}"`);
-	}
-	return resolved;
-}
-
-function resolveHeaders(headers: Record<string, string> | undefined, serverName: string): Record<string, string> {
-	const resolved: Record<string, string> = {};
-	for (const [key, value] of Object.entries(headers ?? {})) {
-		resolved[key] = resolveConfigValue(value, `MCP server "${serverName}" header "${key}"`);
-	}
-	return resolved;
-}
-
-async function closeQuietly(client?: McpClientLike, transport?: McpTransportLike): Promise<void> {
-	if (client) {
-		try {
-			await client.close();
-		} catch {
-			// already closed or failed while closing
-		}
-	}
-	if (transport) {
-		try {
-			await transport.close();
-		} catch {
-			// already closed or failed while closing
-		}
+		const rule = (properties as Record<string, unknown>)[key];
+		if (!rule || typeof rule !== "object" || !("type" in rule)) continue;
+		const actual = value === null ? "null" : Array.isArray(value) ? "array" : typeof value;
+		const types = Array.isArray(rule.type) ? rule.type : [rule.type];
+		if (!types.includes(actual) && !(Number.isInteger(value) && types.includes("integer"))) invalid();
 	}
 }
 
-/** Lazy MCP connections: servers start on first use and stay connected until stopped or the pool closes. */
+function timeout(slot: Slot): number {
+	return (slot.definition.config.timeout ?? 60) * 1000;
+}
+
+function assertLive(slot: Slot, signal?: AbortSignal): void {
+	check(signal);
+	if (slot.life.signal.aborted) throw new GatewayError("disconnected", "MCP server disconnected or stopped.");
+}
+
+/** Session owner. One slot per live server, one connect and at most one discovery in flight per slot. */
 export class McpServerPool {
 	private readonly definitions = new Map<string, ServerDefinition>();
-	private readonly states = new Map<string, ServerState>();
-	private closed = false;
+	private readonly slots = new Map<string, Slot>();
+	private readonly failures = new Map<string, string>();
+	private readonly factory: typeof createConnection;
+	private readonly allowed: () => boolean;
+	private shutdown?: Promise<void>;
+	private initialized = false;
 	readonly cwd: string;
 
-	constructor(cwd: string) {
+	constructor(cwd: string, factory = createConnection, allowed = () => true) {
 		this.cwd = cwd;
+		this.factory = factory;
+		this.allowed = allowed;
 	}
 
-	/** Replace the configured servers. Later entries with the same name win. */
+	private authorize(): void {
+		if (!this.allowed()) throw new GatewayError("denied", "MCP is unavailable for this session.");
+	}
+
 	setServers(defs: readonly ServerDefinition[]): void {
-		this.definitions.clear();
-		for (const def of defs) this.definitions.set(def.name, def);
-		for (const name of [...this.states.keys()]) {
-			if (!this.definitions.has(name)) this.states.delete(name);
-		}
+		if (this.initialized || this.shutdown) throw new GatewayError("invalid", "Use a new pool for a new configuration.");
+		this.initialized = true;
+		for (const def of defs) if (def.config.enabled !== false) this.definitions.set(def.name, def);
 	}
 
-	/** Current status of every configured server. Never starts anything. */
 	list(): ServerStatus[] {
-		return [...this.definitions.values()].map((def) => {
-			const status: ServerStatus = {
-				name: def.name,
-				scope: def.scope,
-				source: def.source,
-				state: "stopped",
-				...(def.config.description === undefined ? {} : { description: def.config.description }),
+		return [...this.definitions.values()].map(({ name, scope, source, config }) => {
+			const slot = this.slots.get(name);
+			const error = this.failures.get(name);
+			return {
+				name, scope, source, description: config.description, error,
+				state: slot?.closing ? "stopping" : slot?.opening ? "starting" : slot ? "running" : error ? "failed" : "stopped",
+				toolCount: this.cachedTools(name)?.length, discovering: !!slot?.listing, activeCalls: slot?.calls ?? 0,
 			};
-			const current = this.states.get(def.name);
-			if (current) {
-				status.state = current.state;
-				if (current.state === "running") status.toolCount = current.tools.length;
-				if (current.state === "failed") status.error = current.error;
-			}
-			return status;
 		});
 	}
 
-	/** Ensure the named server is connected, starting it on first use. Concurrent calls share one start. */
-	async ensureRunning(name: string): Promise<RunningServer> {
-		const def = this.definitions.get(name);
-		if (!def) throw new Error(`MCP server "${name}" is not configured for this project.`);
-		if (this.closed) throw new Error(`MCP server "${name}" cannot start: the MCP pool is closed.`);
-
-		const current = this.states.get(name);
-		if (current?.state === "running") return { client: current.client, tools: current.tools };
-		if (current?.state === "starting") return current.promise;
-
-		const promise = this.start(def);
-		// Callers still see the rejection; this only prevents an unhandled rejection warning when nobody awaits.
-		promise.catch(() => {});
-		this.states.set(name, { state: "starting", promise });
-		return promise;
+	cachedTools(name: string): readonly McpTool[] | undefined {
+		const slot = this.slots.get(name);
+		return slot?.expires !== undefined && performance.now() >= slot.expires ? undefined : slot?.catalog;
 	}
 
-	async listTools(name: string): Promise<McpTool[]> {
-		const running = await this.ensureRunning(name);
-		return running.tools;
+	private definition(name: string): ServerDefinition {
+		if (this.shutdown) throw new GatewayError("unavailable", "The MCP pool is closed.");
+		this.authorize();
+		const definition = this.definitions.get(name);
+		if (!definition) throw new GatewayError("denied", `MCP server "${name}" is not configured for this project.`);
+		return definition;
 	}
 
-	async callTool(name: string, tool: string, args: Record<string, unknown> = {}): Promise<McpCallToolResult> {
-		const running = await this.ensureRunning(name);
-		return running.client.callTool(tool, args);
-	}
-
-	/** Close one server and clear its state. Safe when the server is not running. */
-	async stop(name: string): Promise<void> {
-		const current = this.states.get(name);
-		if (!current) return;
-		if (current.state === "starting") {
-			try {
-				await current.promise;
-			} catch {
-				// the start recorded its own failure or was cancelled
-			}
-		}
-		const latest = this.states.get(name);
-		if (latest?.state === "running") {
-			this.states.set(name, { state: "stopped" });
-			await closeQuietly(latest.client);
-			return;
-		}
-		if (latest?.state === "failed") this.states.set(name, { state: "stopped" });
-	}
-
-	/** Close every server, wait out starts in progress, and refuse later starts. */
-	async closeAll(): Promise<void> {
-		this.closed = true;
-		const starts: Promise<unknown>[] = [];
-		const clients: McpClientLike[] = [];
-		for (const state of this.states.values()) {
-			if (state.state === "starting") starts.push(state.promise.catch(() => {}));
-			else if (state.state === "running") clients.push(state.client);
-		}
-		await Promise.all(starts);
-		for (const state of this.states.values()) {
-			if (state.state === "running") clients.push(state.client);
-		}
-		this.states.clear();
-		await Promise.allSettled(clients.map((client) => closeQuietly(client)));
-	}
-
-	private async start(def: ServerDefinition): Promise<RunningServer> {
-		const { name, config } = def;
-		let client: McpClientLike | undefined;
-		let transport: McpTransportLike | undefined;
+	private async open(slot: Slot): Promise<void> {
+		const { name } = slot.definition;
 		try {
-			const mcp = await loadPiMcp();
-			const timeoutMs = (config.timeout ?? 60) * 1000;
-			if ("url" in config) {
-				transport = new mcp.StreamableHttpTransport({
-					url: config.url,
-					headers: resolveHeaders(config.headers, name),
+			await bounded(timeout(slot), [slot.life.signal], async (signal) => {
+				const client = await this.factory(this.cwd, slot.definition);
+				// The factory only constructs a dormant handle. A late import must never spawn.
+				check(signal);
+				this.authorize();
+				slot.connection = client;
+				const offClose = client.onClose(() => {
+					if (!slot.life.signal.aborted) void this.retire(slot, slot.opening ? "Connection failed." : "Connection closed unexpectedly.");
 				});
-			} else {
-				transport = new mcp.StdioTransport({
-					command: expandHome(config.command),
-					args: config.args?.map(expandHome),
-					cwd: resolve(this.cwd, expandHome(config.cwd ?? ".")),
-					env: resolveEnv(config.env, name),
-					stderr: "pipe",
+				const offChange = client.onToolsChanged(() => {
+					slot.revision++;
+					slot.catalog = undefined;
 				});
-			}
-			client = new mcp.McpClient({
-				name: "pi",
-				version: "0.1.0",
-				protocol: config.protocol ?? "auto",
-				requestTimeoutMs: timeoutMs,
-				connectTimeoutMs: timeoutMs,
-				roots: [{ uri: pathToFileURL(this.cwd).href, name: basename(this.cwd) }],
+				slot.unsubscribe = () => { offChange(); offClose(); };
+				await client.connect();
 			});
-			client.onClose(() => {
-				const current = this.states.get(name);
-				if (current?.state === "running" && current.client === client) {
-					this.states.set(name, { state: "stopped" });
-				}
-			});
-			await client.connect(transport);
-			const tools = client.serverCapabilities?.tools ? await client.listTools() : [];
-			if (this.closed) throw new Error(`MCP server "${name}" was closed before it finished starting`);
-			const running: RunningServer = { client, tools };
-			this.states.set(name, { state: "running", client, tools });
-			return running;
+			assertLive(slot);
+			slot.opening = undefined;
 		} catch (error) {
-			await closeQuietly(client, transport);
-			if (this.closed) {
-				this.states.set(name, { state: "stopped" });
-				throw error instanceof Error ? error : new Error(String(error));
-			}
-			const base = error instanceof Error ? error.message : String(error);
-			const stderrTail = transport?.stderr?.trim().slice(-1000);
-			const detail = stderrTail ? `${base}\n${stderrTail}` : base;
+			const detail = error instanceof GatewayError && error.code !== "cancelled" ? error.message : "Check configuration and server availability.";
 			const message = `MCP server "${name}" failed to connect: ${detail}`;
-			this.states.set(name, { state: "failed", error: message });
-			throw new Error(message);
+			const cleanup = this.retire(slot, message);
+			if (error instanceof GatewayError && (error.code === "timeout" || error.code === "denied")) throw error;
+			await cleanup;
+			throw new GatewayError("failed", message);
 		}
+	}
+
+	private async use<T>(name: string, signal: AbortSignal | undefined, run: (slot: Slot) => Promise<T>): Promise<T> {
+		check(signal);
+		const definition = this.definition(name);
+		let slot = this.slots.get(name);
+		if (slot?.closing) throw new GatewayError("unavailable", "MCP server is stopping.");
+		if (!slot) {
+			if (this.slots.size >= MAX_LIVE) throw new GatewayError("unavailable", "Stop another server before connecting more.");
+			slot = { definition, life: new AbortController(), revision: 0, users: 0, calls: 0 };
+			this.slots.set(name, slot);
+			this.failures.delete(name);
+			slot.opening = this.open(slot);
+		}
+		if (slot.users >= MAX_OPERATIONS) throw new GatewayError("unavailable", "MCP server is busy.");
+		slot.users++;
+		try {
+			if (slot.opening) await wait(slot.opening, signal);
+			assertLive(slot, signal);
+			return await run(slot);
+		} finally {
+			slot.users--;
+			if (!slot.users && signal?.aborted && slot.opening) void this.retire(slot);
+		}
+	}
+
+	connect(name: string, signal?: AbortSignal): Promise<void> {
+		return this.use(name, signal, async () => {});
+	}
+
+	private async discover(slot: Slot, controller: AbortController): Promise<McpTool[]> {
+		const revision = slot.revision;
+		try {
+			const tools = await bounded(timeout(slot), [slot.life.signal, controller.signal], (signal) => slot.connection!.listTools(signal));
+			assertLive(slot, controller.signal);
+			if (slot.revision !== revision) throw new GatewayError("unavailable", "Tool list changed during discovery. Discover again.");
+			const names = new Set(tools.map((item) => item.name));
+			if (names.size !== tools.length || tools.some((item) => !TOOL_NAME.test(item.name))) {
+				throw new GatewayError("invalid", "MCP returned unsupported or duplicate tool names.");
+			}
+			slot.catalog = tools;
+			if ("url" in slot.definition.config) slot.expires = performance.now() + HTTP_CACHE_MS;
+			return tools;
+		} catch (error) {
+			if (error instanceof GatewayError && (error.code === "unavailable" || error.code === "invalid")) throw error;
+			const failure = error instanceof GatewayError && error.code !== "cancelled" ? error : new GatewayError("failed", "MCP tool discovery failed.");
+			if (!controller.signal.aborted && !slot.calls) void this.retire(slot, failure.message);
+			throw failure;
+		} finally {
+			if (slot.listing?.controller === controller) slot.listing = undefined;
+		}
+	}
+
+	private async tools(slot: Slot, signal?: AbortSignal, refresh = false): Promise<McpTool[]> {
+		this.authorize();
+		if (refresh || !this.cachedTools(slot.definition.name)) slot.catalog = undefined;
+		if (slot.catalog) return slot.catalog;
+		if (!slot.listing) {
+			const controller = new AbortController();
+			slot.listing = { controller, waiters: 0, work: this.discover(slot, controller) };
+		}
+		const listing = slot.listing;
+		listing.waiters++;
+		try {
+			const tools = await wait(listing.work, signal);
+			assertLive(slot, signal);
+			return tools;
+		} finally {
+			listing.waiters--;
+			if (!listing.waiters && signal?.aborted && slot.listing === listing) {
+				slot.listing = undefined;
+				listing.controller.abort();
+				if (slot.users === 1) void this.retire(slot);
+			}
+		}
+	}
+
+	listTools(name: string, signal?: AbortSignal, refresh = false): Promise<McpTool[]> {
+		return this.use(name, signal, (slot) => this.tools(slot, signal, refresh));
+	}
+
+	async callTool(name: string, tool: string, args: Record<string, unknown> = {}, signal?: AbortSignal, expected?: readonly McpTool[]): Promise<McpCallToolResult> {
+		if (expected && expected !== this.cachedTools(name)) throw new GatewayError("unavailable", "Tool list changed. Browse again.");
+		return this.use(name, signal, async (slot) => {
+			const tools = expected ?? await this.tools(slot, signal);
+			assertLive(slot, signal);
+			this.authorize();
+			if (this.cachedTools(name) !== tools) throw new GatewayError("unavailable", "Tool list changed. Browse again.");
+			const target = tools.find((item) => item.name === tool);
+			if (!target) throw new GatewayError("denied", `MCP server "${name}" has no tool "${tool}".`);
+			checkArguments(target.inputSchema, args);
+			slot.calls++;
+			try {
+				const result = await bounded(timeout(slot), signal ? [signal, slot.life.signal] : [slot.life.signal],
+					(request) => slot.connection!.callTool(tool, args, request));
+				assertLive(slot, signal);
+				return result;
+			} catch (error) {
+				if (error instanceof GatewayError && error.code === "rejected") throw error;
+				const code = signal?.aborted ? "cancelled" : error instanceof GatewayError && error.code === "timeout" ? "timeout"
+					: slot.life.signal.aborted ? "disconnected" : "failed";
+				const reason = { cancelled: "cancelled", timeout: "timed out", disconnected: "disconnected", failed: "failed" }[code];
+				// A single request failure must not tear down unrelated in-flight RPCs.
+				if (slot.users === 1 || slot.closing) {
+					const cleanup = this.retire(slot, code === "cancelled" ? undefined : `Last call ${reason}.`);
+					if (code === "failed" || code === "disconnected") await cleanup;
+				}
+				throw new GatewayError(code, `MCP call ${reason} after dispatch. Remote outcome unknown; do not retry automatically.`, true);
+			} finally {
+				slot.calls--;
+			}
+		});
+	}
+
+	private retire(slot: Slot, failure?: string): Promise<void> {
+		if (slot.closing) return slot.closing;
+		const { name } = slot.definition;
+		// Install the shared close promise before abort or close can synchronously re-enter.
+		slot.closing = Promise.resolve().then(async () => {
+			const finish = () => {
+				if (this.slots.get(name) !== slot) return;
+				this.slots.delete(name);
+				this.failures.delete(name);
+				if (failure && !this.shutdown) this.failures.set(name, failure);
+			};
+			try {
+				if (!slot.connection) return finish();
+				await bounded(4000, [], () => slot.connection!.close().then(finish));
+			} catch {
+				// A timeout is not proof of exit. Keep the slot quarantined until a late close settles.
+				if (this.slots.get(name) === slot) this.failures.set(name, INCOMPLETE);
+			}
+		});
+		slot.catalog = undefined;
+		slot.unsubscribe?.();
+		slot.life.abort();
+		return slot.closing;
+	}
+
+	async stop(name: string): Promise<void> {
+		this.definition(name);
+		const slot = this.slots.get(name);
+		if (!slot) { this.failures.delete(name); return; }
+		await this.retire(slot);
+		const error = this.failures.get(name);
+		if (error) throw new GatewayError("failed", error);
+	}
+
+	closeAll(): Promise<void> {
+		this.shutdown ??= Promise.all([...this.slots.values()].map((slot) => this.retire(slot))).then(() => {
+			if (this.slots.size) throw new GatewayError("failed", INCOMPLETE);
+			this.failures.clear();
+		});
+		return this.shutdown;
 	}
 }

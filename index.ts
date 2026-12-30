@@ -1,146 +1,106 @@
 import { Type } from "typebox";
-import { CONFIG_DIR_NAME, getAgentDir, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import {
+	CONFIG_DIR_NAME, getAgentDir,
+	type ExtensionAPI, type ExtensionContext,
+} from "@earendil-works/pi-coding-agent";
+import { Text } from "@earendil-works/pi-tui";
 import { loadLazyMcpConfig } from "./src/config.ts";
-import { buildToolDescription, findMcpTool, formatStatus, formatToolDescription, formatTools } from "./src/format.ts";
-import { executeMcpTool, resultToPreviewText, type McpToolParams } from "./src/gateway.ts";
-import { MAX_COMMAND_PREVIEW_BYTES, limitText, saveFullOutput } from "./src/output.ts";
+import { recordedSummary, TOOL_DESCRIPTION } from "./src/format.ts";
+import { executeMcpTool, MODEL_ACTIONS, unavailable, type McpToolParams } from "./src/gateway.ts";
+import { showMenu } from "./src/menu.ts";
+import { sanitizeText, truncateChars } from "./src/output.ts";
 import { McpServerPool } from "./src/pool.ts";
-import type { LoadedConfig } from "./src/types.ts";
+import type { LoadedConfig, McpTool } from "./src/types.ts";
 
-const McpParameters = Type.Object({
-	action: Type.String({
-		enum: ["list", "tools", "describe", "call", "stop"],
-		description: "list: server status (starts nothing); tools: list a server's tools with compact parameter signatures; describe: show one tool's full inputSchema; call: call one tool; stop: close a server",
-	}),
-	server: Type.Optional(Type.String({ description: "MCP server name (tools, describe, call, stop)" })),
-	tool: Type.Optional(Type.String({ description: "MCP tool name (describe, call)" })),
-	args: Type.Optional(Type.Any({ description: "JSON object of tool arguments (call)" })),
+const parameters = Type.Object({
+	action: Type.String({ enum: [...MODEL_ACTIONS] }),
+	server: Type.Optional(Type.String({ minLength: 1, maxLength: 128, description: "Required except for list" })),
+	tool: Type.Optional(Type.String({ minLength: 1, maxLength: 128, description: "For describe and call" })),
+	args: Type.Optional(Type.Object({}, { additionalProperties: true, description: "Tool arguments for call" })),
 }, { additionalProperties: false });
 
-function errorMessage(error: unknown): string {
-	return error instanceof Error ? error.message : String(error);
+function load(ctx: ExtensionContext): LoadedConfig {
+	const agentDir = getAgentDir();
+	return loadLazyMcpConfig({ agentDir, cwd: ctx.cwd, projectTrusted: ctx.isProjectTrusted(), configDirName: CONFIG_DIR_NAME });
 }
 
-async function previewText(text: string): Promise<string> {
-	const limited = await limitText(text, {
-		maxBytes: MAX_COMMAND_PREVIEW_BYTES,
-		saveOutput: saveFullOutput,
-	});
-	return limited.text;
-}
-
-const COMMAND_USAGE = "Usage: /mcp [status | tools <server> | describe <server> <tool> | call <server> <tool> [json-args] | stop <server>]";
+const child = () => process.env.PI_SUBAGENT_CHILD === "1";
+const interactive = (ctx: ExtensionContext) => !child() && ctx.mode === "tui" && ctx.hasUI;
 
 export default function registerMcpLazyExtension(pi: ExtensionAPI): void {
-	let pool: McpServerPool | undefined;
-	let loaded: LoadedConfig | undefined;
-
-	const requirePool = (): McpServerPool => {
-		if (!pool) throw new Error("MCP config is not loaded for this session yet.");
-		return pool;
+	let active: { pool: McpServerPool; loaded: LoadedConfig; trusted: boolean } | undefined;
+	const close = async () => {
+		const previous = active;
+		active = undefined;
+		await previous?.pool.closeAll();
 	};
+	function bind(ctx: ExtensionContext, loaded: LoadedConfig, trusted: boolean) {
+		const pool: McpServerPool = new McpServerPool(ctx.cwd, undefined, () =>
+			active?.pool === pool && trusted && !child() && ctx.isProjectTrusted() && pi.getActiveTools().includes("mcp"));
+		pool.setServers(loaded.servers);
+		active = { pool, loaded, trusted };
+	}
 
+	// This registration must exist at factory time, even in a child. Otherwise Pi may
+	// silently substitute its eager built-in extension before session_start.
 	pi.registerCommand("mcp", {
-		description: "Lazy MCP: status, tools <server>, describe <server> <tool>, call <server> <tool> [json-args], stop <server>",
-		handler: async (rawArgs, ctx) => {
-			const args = rawArgs.trim();
-			try {
-				if (args === "" || args === "status") {
-					ctx.ui.notify(await previewText(formatStatus(pool?.list(), loaded)), "info");
-					return;
-				}
-				const toolsMatch = /^tools\s+(\S+)$/.exec(args);
-				if (toolsMatch) {
-					const server = toolsMatch[1]!;
-					const tools = await requirePool().listTools(server);
-					ctx.ui.notify(await previewText(formatTools(server, tools)), "info");
-					return;
-				}
-				const describeMatch = /^describe\s+(\S+)\s+(\S+)$/.exec(args);
-				if (describeMatch) {
-					const server = describeMatch[1]!;
-					const toolName = describeMatch[2]!;
-					const tools = await requirePool().listTools(server);
-					const tool = findMcpTool(tools, toolName);
-					if (!tool) {
-						ctx.ui.notify(await previewText(`MCP server "${server}" has no tool "${toolName}".`), "error");
-						return;
-					}
-					ctx.ui.notify(await previewText(formatToolDescription(server, tool)), "info");
-					return;
-				}
-				if (/^describe(?:\s|$)/.test(args)) {
-					ctx.ui.notify("Usage: /mcp describe <server> <tool>", "error");
-					return;
-				}
-				const callMatch = /^call\s+(\S+)\s+(\S+)(?:\s+([\s\S]+))?$/.exec(args);
-				if (callMatch) {
-					const server = callMatch[1]!;
-					const tool = callMatch[2]!;
-					let toolArgs: Record<string, unknown> = {};
-					const rawJson = callMatch[3]?.trim();
-					if (rawJson) {
-						let parsed: unknown;
-						try {
-							parsed = JSON.parse(rawJson);
-						} catch (error) {
-							ctx.ui.notify(await previewText(`Invalid JSON args: ${errorMessage(error)}`), "error");
-							return;
-						}
-						if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
-							ctx.ui.notify("JSON args must be an object.", "error");
-							return;
-						}
-						toolArgs = parsed as Record<string, unknown>;
-					}
-					// Execute exactly once; preview truncation never replays the call.
-					const result = await requirePool().callTool(server, tool, toolArgs);
-					const isError = result.isError === true;
-					ctx.ui.notify(await previewText(resultToPreviewText(result)), isError ? "error" : "info");
-					return;
-				}
-				const stopMatch = /^stop\s+(\S+)$/.exec(args);
-				if (stopMatch) {
-					const server = stopMatch[1]!;
-					await requirePool().stop(server);
-					ctx.ui.notify(await previewText(`Stopped MCP server "${server}".`), "info");
-					return;
-				}
-				ctx.ui.notify(COMMAND_USAGE, "error");
-			} catch (error) {
-				ctx.ui.notify(await previewText(errorMessage(error)), "error");
+		description: "Browse project MCP servers, connect, discover tools or stop a server",
+		async handler(raw, ctx) {
+			const session = active;
+			if (!interactive(ctx) || !session) {
+				if (ctx.hasUI) ctx.ui.notify("MCP management requires the main interactive session.", "warning");
+				return;
 			}
+			const { pool, loaded } = session;
+			const alive = () => active === session && interactive(ctx) && pool.cwd === ctx.cwd && (!session.trusted || ctx.isProjectTrusted());
+			await showMenu(ctx.ui, {
+				alive, readOnly: process.env.MCP_LAZY_MENU_LIVE !== "1", list: () => pool.list(), cached: (name) => pool.cachedTools(name),
+				async run(params: McpToolParams, signal: AbortSignal, catalog?: readonly McpTool[]) {
+					if (!alive() || (params.action !== "list" && (!ctx.isProjectTrusted() || !pi.getActiveTools().includes("mcp")))) {
+						return unavailable();
+					}
+					// Pi 1.12 commands cannot run through tool_call policy hooks. Do not
+					// enable an alternate live execution path by default or from project JSON.
+					if (params.action !== "list" && !(params.action === "describe" && catalog) && process.env.MCP_LAZY_MENU_LIVE !== "1") {
+						return unavailable("Read-only menu. Live menu actions bypass model tool hooks. To allow them, start Pi with MCP_LAZY_MENU_LIVE=1.");
+					}
+					return executeMcpTool(pool, loaded, params, { caller: "operator", signal, catalog });
+				},
+			}, !!raw.trim());
 		},
 	});
+	if (child()) return;
 
+	pi.registerTool({
+		name: "mcp", label: "MCP", description: TOOL_DESCRIPTION, parameters,
+		async execute(_id, params, signal, _update, ctx) {
+			const session = active;
+			if (!session || child() || session.pool.cwd !== ctx.cwd || !pi.getActiveTools().includes("mcp") ||
+				(!ctx.isProjectTrusted() && (session.trusted || params.action !== "list"))) return unavailable();
+			return executeMcpTool(session.pool, session.loaded, params, { signal });
+		},
+		renderCall(args, theme) {
+			const label = [args.action, args.server, args.tool].filter((part) => typeof part === "string" && /^[A-Za-z0-9_.-]{1,128}$/.test(part)).join(" ");
+			return new Text(theme.fg("toolTitle", `MCP ${label}`), 0, 0);
+		},
+		renderResult(result, { expanded }, theme, ctx) {
+			// Only render the supplied record. Old results need no live catalog or temp-file reads.
+			const summary = recordedSummary(result.details, ctx.isError, ctx.durationMs);
+			const text = result.content.map((item) => item.type === "text" ? sanitizeText(item.text) : "[image]").join("\n");
+			const lines = text.split("\n");
+			const preview = expanded ? text : lines.slice(0, 3).map((line) => truncateChars(line, 140)).join("\n");
+			const more = preview !== text ? `\n${ctx.keyHint("app.tools.expand", "expand")}` : "";
+			return new Text(theme.fg(ctx.isError ? "error" : "muted", summary) + `\n${preview}${more}`, 0, 0);
+		},
+	});
 	pi.on("session_start", async (_event, ctx) => {
-		const nextLoaded = loadLazyMcpConfig({
-			agentDir: getAgentDir(),
-			cwd: ctx.cwd,
-			projectTrusted: ctx.isProjectTrusted(),
-			configDirName: CONFIG_DIR_NAME,
-		});
-		const previous = pool;
-		if (previous) await previous.closeAll();
-		const nextPool = new McpServerPool(ctx.cwd);
-		nextPool.setServers(nextLoaded.servers);
-		pool = nextPool;
-		loaded = nextLoaded;
-
-		pi.registerTool({
-			name: "mcp",
-			label: "MCP",
-			description: buildToolDescription(nextLoaded),
-			parameters: McpParameters,
-			execute: async (_toolCallId, params, _signal, _onUpdate, _ctx) =>
-				executeMcpTool(nextPool, nextLoaded, params as McpToolParams),
-		});
+		await close();
+		if (!child()) bind(ctx, load(ctx), ctx.isProjectTrusted());
 	});
-
-	pi.on("session_shutdown", async () => {
-		const current = pool;
-		pool = undefined;
-		loaded = undefined;
-		if (current) await current.closeAll();
+	pi.on("session_tree", async (_event, ctx) => {
+		const previous = active;
+		await close();
+		if (previous && previous.pool.cwd === ctx.cwd && !child()) bind(ctx, previous.loaded, previous.trusted);
 	});
+	pi.on("session_shutdown", close);
 }
